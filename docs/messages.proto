@@ -1,0 +1,147 @@
+message GetMatchCodeReq {
+  uint64 uin = 1;
+  uint32 platform = 2;
+  WTDSDeviceInfo deviceInfo = 3;
+}
+message GetMatchCodeRsp {
+  int32 errCode = 1;
+  string matchCode = 2;
+  int64 expireAt = 3;
+  int64 expiration = 4;
+  string errTips = 5;
+}
+message GetMatchCodeStatusReq {
+  uint64 uin = 1;
+  uint32 platform = 2;
+  string selfMatchCode = 3;
+}
+message GetMatchCodeStatusRsp {
+  int32 status = 1;
+  string bindId = 2;
+  bool showReconfirm = 3;
+  WTDSDeviceInfo deviceInfo = 4;
+}
+message BindMatchCodeReq {
+  uint64 uin = 1;
+  uint32 platform = 2;
+  string matchCode = 3;
+  string selfMatchCode = 4;
+  WTDSDeviceInfo deviceInfo = 5;
+}
+message BindMatchCodeRsp {
+  int32 errCode = 1;
+  string bindId = 2;
+  bool showReconfirm = 3;
+  WTDSDeviceInfo deviceInfo = 4;
+  string errTips = 5;
+}
+message RealBindMatchCodeReq {
+  uint64 uin = 1;
+  uint32 platform = 2;
+  string bindId = 3;
+}
+message RealBindMatchCodeRsp {
+  int32 errCode = 1;
+  uint64 groupId = 2;
+  BoundInfo boundInfo = 3;
+  string errTips = 4;
+}
+message ReleaseMatchCodeOrBindReq {
+  uint64 uin = 1;
+  uint32 platform = 2;
+  string selfMatchCode = 3;
+  string bindId = 4;
+}
+message ReleaseMatchCodeOrBindRsp {
+}
+message UnbindReq {
+  uint64 uin = 1;
+  uint32 platform = 2;
+  uint64 unbindUin = 3;
+}
+message UnbindRsp {
+  int32 errCode = 1;
+  string errTips = 2;
+}
+message GetGroupInfoReq {
+  uint64 uin = 1;
+  uint32 platform = 2;
+  uint64 filter = 3;
+  uint64 currentClipboardVersion = 4;
+  uint64 currentUserHotWordsVersion = 5;
+  string currentTransferCode = 6;
+}
+message GetGroupInfoRsp {
+  GroupInfo group = 1;
+  int32 errCode = 2;
+  string deviceRemarkName = 3;
+}
+message SendClipboardMsgReq {
+  uint64 uin = 1;
+  uint32 platform = 2;
+  ClipboardMsg clipboardMsg = 3;
+  uint64 groupId = 4;
+}
+message SendClipboardMsgRsp {
+  int32 errCode = 1;
+  uint64 version = 2;
+}
+message SendUserHotWordsReq {
+  uint64 uin = 1;
+  uint32 platform = 2;
+  UserHotWords userHotWords = 3;
+  uint64 groupId = 4;
+}
+message SendUserHotWordsRsp {
+  int32 errCode = 1;
+  uint64 version = 2;
+}
+message PushClipboardMsg {
+  uint64 groupId = 1;
+  ClipboardMsg msg = 2;
+}
+// 没有定义: PushUserHotWords
+message WTDSDeviceInfo {
+  string name = 1;
+  uint32 platform = 2;
+  int64 bindTime = 3;
+  string clientVersion = 4;
+  bool supportFileTransfer = 5;
+  string deviceOriginName = 6;
+}
+message BoundInfo {
+  uint64 uin = 1;
+  WTDSDeviceInfo deviceInfo = 2;
+}
+message GroupInfo {
+  uint64 groupId = 1;
+  repeated BoundInfo listArray = 2;
+  ClipboardMsg clipboardMsg = 3;
+  UserHotWords userHotWords = 4;
+  uint64 funcSwitch = 5;
+  PushP2PTransferInvite pendingTransferInvite = 7;
+}
+message ClipboardMsg {
+  uint64 version = 1;
+  int32 type = 2;
+  string data_p = 3;
+  int64 expireAt = 4;
+  int64 expiration = 5;
+  bytes binaryData = 6;
+  uint64 fromUin = 7;
+  bytes extraInfo = 8;
+  string traceId = 9;
+}
+message UserHotWords {
+  uint64 version = 1;
+  bytes data_p = 2;
+}
+message PushP2PTransferInvite {
+  string transferCode = 1;
+  string deviceName = 2;
+  uint64 senderUin = 3;
+  int64 sendTime = 4;
+  uint32 platform = 5;
+  uint64 capabilities = 6;
+  bool reInvite = 7;
+}

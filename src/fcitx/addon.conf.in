@@ -1,0 +1,12 @@
+[Addon]
+Name=WeType Native
+Name[zh_CN]=微信拼音（原生）
+Category=InputMethod
+Version=0.1
+Library=@DIR@/libwetype-linux
+Type=SharedLibrary
+OnDemand=True
+Configurable=True
+
+[Addon/OptionalDependencies]
+0=notifications

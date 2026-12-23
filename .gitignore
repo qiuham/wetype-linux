@@ -1,0 +1,10 @@
+*.o
+*.so
+*.so.*
+pkgdir/
+build/
+out/
+app/
+toolchain/
+engine.x64
+*.zip
