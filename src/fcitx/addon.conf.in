@@ -1,6 +1,6 @@
 [Addon]
-Name=WeType Native
-Name[zh_CN]=微信拼音（原生）
+Name=WeType
+Name[zh_CN]=微信拼音
 Category=InputMethod
 Version=0.1
 Library=@DIR@/libwetype-linux

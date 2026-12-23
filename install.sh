@@ -22,7 +22,7 @@ for x in parts:
     m=re.match(r'\[Groups/0/Items/\d+\]',x)
     if m: x=f'[Groups/0/Items/{len([y for y in out if y.startswith("[Groups/0/Items/")])}]'+x[m.end():]
     out.append(x)
-open(p,'w').write(re.sub(r'(?m)^DefaultIM=wetype-linux$','DefaultIM=pinyin',''.join(out)))
+open(p,'w').write(re.sub(r'(?m)^DefaultIM=wetype-linux$','DefaultIM=keyboard-us',''.join(out)))
 PY
   then echo "修改 $P 失败，恢复启动 Fcitx5"; start; exit 1; fi
   rm -f "$A" "$I"; start && echo "已移除。程序：$L  词库：$XDG_DATA/wetype-linux（不需要可自行删除）"; exit
