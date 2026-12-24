@@ -1,7 +1,8 @@
-// Fcitx5 插件：把按键排队交给引擎进程，按回复刷新界面。这里不等待引擎，也不猜它的状态。
+// Fcitx5 插件：把按键排队交给引擎进程，按回复刷新界面。平时不等引擎，只有顺序会乱时才短暂等一下（drain）。
 #include "ipc.h"
 #include "proto.h"
 #include "text.h"
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <dlfcn.h>
@@ -19,6 +20,7 @@
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <fcitx/action.h>
 #include <fcitx/menu.h>
 #include <fcitx/statusarea.h>
@@ -157,6 +159,15 @@ public:
     if (a == args_) return false;
     args_ = std::move(a);
     return true;
+  }
+
+  // 等手上的请求都有回复，最多 0.1 秒；后面的事要排在上屏之后时用
+  void drain() {
+    uint64_t end = now(CLOCK_MONOTONIC) + 100000;
+    for (uint64_t t; inflight_ > 0 && fd_ >= 0 && (t = now(CLOCK_MONOTONIC)) < end;) {
+      pollfd p{fd_, POLLIN, 0};
+      if (::poll(&p, 1, (end - t) / 1000 + 1) > 0) read();
+    }
   }
 
   void stop(bool force = false) {
@@ -429,9 +440,11 @@ public:
     Key k = ev.key().normalize();
     auto sym = k.sym();
     if (Key(sym).isModifier() || ic->capabilityFlags().testAny(CapabilityFlag::PasswordOrSensitive)) return;
-    bool busy = active();
     bool plain = !(k.states() & KeyStates{KeyState::Ctrl, KeyState::Alt, KeyState::Super});
     uint32_t u = Key::keySymToUnicode(sym);
+    // 快捷键、方向键、翻页键不排队，前面有字正要上屏就等一下
+    if (committing() && (!plain || !queues(sym, u))) eng_.drain();
+    bool busy = active();
     if (!plain) {
       if (!busy) forget();
       return;
@@ -440,6 +453,7 @@ public:
     if (ic != icRef_.get()) {
       drop();
       forget();
+      shown_.clear();
       icRef_ = ic->watch();
       busy = false;
     }
@@ -501,12 +515,11 @@ public:
 
   void deactivate(const InputMethodEntry &, InputContextEvent &ev) override {
     auto *ic = ev.inputContext();
-    if (ic == icRef_.get() && active()) {
-      if (ev.type() == EventType::InputContextSwitchInputMethod) push({proto::Enter});
-      drop();
-    }
+    if (ic == icRef_.get() && active())
+      settle(ic, ev.type() == EventType::InputContextSwitchInputMethod);
+    else
+      clearUi(ic);
     forget();
-    clearUi(ic);
   }
 
   void reset(const InputMethodEntry &, InputContextEvent &ev) override {
@@ -558,7 +571,21 @@ private:
     return false;
   }
 
+  // 按了空格、回车等，结果还没回来
+  bool committing() const {
+    return std::any_of(queue_.begin(), queue_.end(), [](const Item &x) {
+      return x.live && x.q.type != proto::Text && x.q.type != proto::More && x.q.type != proto::Reset;
+    });
+  }
+
+  // 组词时会排队交给引擎的键；其余的键要么给应用，要么翻候选
+  static bool queues(KeySym s, uint32_t u) {
+    return s == FcitxKey_BackSpace || s == FcitxKey_Return || s == FcitxKey_KP_Enter || s == FcitxKey_Escape ||
+           (u >= 32 && u < 127 && u != '-' && u != '=');
+  }
+
   void push(proto::Request q) {
+    if (q.type != proto::Text && q.type != proto::More) hold();
     queue_.push_back({q, icRef_, true});
     if (!eng_.send(q)) onDead();
   }
@@ -569,6 +596,55 @@ private:
     cur_ = 0;
     push({proto::Reset});
     for (auto &x : queue_) x.live = false;
+  }
+
+  // 离开输入框、切换输入法时保住已打的内容。只剩字母时自己上屏，不等引擎，不然接着打的字会跑到前面；
+  // 还有选词、退格等没处理完才等引擎。cleared = 预编辑不会被应用提交，要整句自己上屏。
+  // 预编辑没显示在应用里的，失焦时没上屏的拼音作废
+  void settle(InputContext *ic, bool cleared) {
+    if (!cleared && !inlined(ic)) {
+      bool wait = committing();
+      drop();
+      clearUi(ic);
+      if (wait) eng_.drain();
+      return;
+    }
+    std::string raw, shown = cleared ? "" : shown_;
+    bool letters = takeRaw(raw);
+    if (!letters) push({proto::Enter});
+    drop();
+    clearUi(ic);
+    if (!letters) return eng_.drain();
+    if (raw.starts_with(shown)) emit(ic, raw.substr(shown.size()), false); // 其余的应用已经提交了
+  }
+
+  static bool chosen(const std::string &preedit) { // 已经选了前面几个字
+    return std::any_of(preedit.begin(), preedit.end(), [](char c) { return c & 0x80; });
+  }
+
+  // 按回车会上屏的内容，跟引擎的 raw_text 一致
+  std::string rawText() const {
+    if (!chosen(st_.preedit)) return st_.raw;
+    std::string s = st_.preedit;
+    std::erase(s, '\'');
+    return s;
+  }
+
+  // 取走还没上屏的字母；前面还有别的键没处理完时返回 false
+  bool takeRaw(std::string &raw) {
+    for (auto &x : queue_)
+      if (x.live ? x.q.type != proto::Text && x.q.type != proto::More
+                 : x.q.type != proto::Reset && x.ic.isValid())
+        return false;
+    raw = rawText();
+    for (auto &x : queue_)
+      if (x.live) {
+        if (x.q.type == proto::Text) raw += x.q.text;
+        x.ic = {}; // 引擎的结果不要了
+      }
+    base_.clear();
+    baseIc_ = {};
+    return true;
   }
 
   void onReply(proto::Reply &r) {
@@ -755,6 +831,7 @@ private:
     if (!cfg_.smartSpell.value()) args += "nospell ";
     if (netOn()) args += "net ";
     if (eng_.setArgs(args)) {
+      if (auto *ic = icRef_.get(); ic && active()) settle(ic, true);
       queue_.clear();
       base_.clear();
       st_ = {};
@@ -838,10 +915,30 @@ private:
     if (st_.more && cur_ + 2 * cfg_.pageSize.value() >= (int)st_.cands.size()) push({proto::More});
   }
 
+  // 应用失焦或重置时会自己提交预编辑。已经按了回车、空格等，内容由引擎上屏，
+  // 就让应用别再提交，否则会出现两遍
+  void hold() {
+    auto *ic = icRef_.get();
+    if (shown_.empty() || !ic) return;
+    shown_.clear();
+    auto &p = ic->inputPanel();
+    Text t;
+    for (size_t i = 0; i < p.clientPreedit().size(); i++)
+      t.append(p.clientPreedit().stringAt(i), p.clientPreedit().formatAt(i) | TextFormatFlag::DontCommit);
+    t.setCursor(p.clientPreedit().cursor());
+    p.setClientPreedit(t);
+    ic->updatePreedit();
+  }
+
   void clearUi(InputContext *ic) {
+    if (ic == icRef_.get()) shown_.clear();
     ic->inputPanel().reset();
     ic->updatePreedit();
     ic->updateUserInterface(UserInterfaceComponent::InputPanel);
+  }
+
+  bool inlined(InputContext *ic) const {
+    return cfg_.inlinePreedit.value() && ic->capabilityFlags().test(CapabilityFlag::Preedit);
   }
 
   void show() {
@@ -849,10 +946,25 @@ private:
     if (!ic) return;
     auto &p = ic->inputPanel();
     p.reset();
+    shown_.clear();
     if (!st_.preedit.empty()) {
-      bool in = cfg_.inlinePreedit.value() && ic->capabilityFlags().test(CapabilityFlag::Preedit);
+      bool in = inlined(ic);
+      TextFormatFlags f = in ? TextFormatFlags{TextFormatFlag::Underline} : TextFormatFlags{};
+      std::string raw = rawText();
+      if (in) shown_ = raw;
       Text t;
-      t.append(st_.preedit, in ? TextFormatFlags{TextFormatFlag::Underline} : TextFormatFlags{});
+      std::string part;
+      size_t i = 0;
+      for (char c : st_.preedit) { // 引擎加的分词号只显示，不提交
+        if (c != '\'' || (i < raw.size() && raw[i] == c)) {
+          part += c, i++;
+          continue;
+        }
+        t.append(part, f);
+        t.append("'", f | TextFormatFlag::DontCommit);
+        part.clear();
+      }
+      t.append(part, f);
       t.setCursor(st_.preedit.size());
       if (in)
         p.setClientPreedit(t);
@@ -991,7 +1103,7 @@ private:
   uint32_t note_ = 0;
   Instance *inst_;
   std::deque<Item> queue_;
-  std::string base_;
+  std::string base_, shown_; // shown_：应用失焦时会自己提交的那部分
   std::deque<uint64_t> deaths_;
   bool dq_ = false, sq_ = false;
   uint32_t prev_ = 0, last_ = 0; // 刚上屏的最后两个字
