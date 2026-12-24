@@ -306,6 +306,7 @@ static proto::Reply handle(const proto::Request &q) {
     break;
   }
   if (composing()) {
+    r.text = raw_text();
     std::lock_guard<std::mutex> g(mu);
     r.preedit = st.preedit;
     r.raw = raw;

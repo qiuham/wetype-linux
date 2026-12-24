@@ -34,7 +34,7 @@ struct Action {
 
 struct Reply {
   std::vector<Action> actions;
-  std::string preedit, raw;
+  std::string preedit, raw, text; // raw：打过的字母；text：按回车会上屏的内容
   std::vector<std::string> cands;
   bool more = false;
 };
@@ -107,6 +107,7 @@ inline std::string enc(const Reply &q) {
   for (auto &a : q.actions) w.u8(a.type), w.u32(a.key), w.s(a.text);
   w.s(q.preedit);
   w.s(q.raw);
+  w.s(q.text);
   w.u8(q.more);
   w.u32(q.cands.size());
   for (auto &c : q.cands) w.s(c);
@@ -124,6 +125,7 @@ inline bool dec(const std::string &b, Reply &q) {
   }
   q.preedit = r.s();
   q.raw = r.s();
+  q.text = r.s();
   q.more = r.u8();
   for (uint32_t n = r.u32(); n && r.ok; n--) q.cands.push_back(r.s());
   return r.ok;

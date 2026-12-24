@@ -266,11 +266,10 @@ private:
   void shut() {
     std::shared_ptr<EventSource> i(std::move(io_)), t(std::move(timer_));
     for (auto &e : {i, t})
-      if (e) e->setEnabled(false);
+      if (e) e->setEnabled(false), old_.push_back(e);
     stop(true);
-    defer_ = loop_.addDeferEvent([i, t](EventSource *) mutable {
-      i.reset();
-      t.reset();
+    defer_ = loop_.addDeferEvent([this](EventSource *) {
+      old_.clear();
       return true;
     });
   }
@@ -290,6 +289,7 @@ private:
   std::deque<std::string> out_;
   std::unique_ptr<EventSourceIO> io_;
   std::unique_ptr<EventSourceTime> timer_;
+  std::vector<std::shared_ptr<EventSource>> old_; // 停用了、等下一轮再释放的
   std::unique_ptr<EventSource> defer_;
 };
 
@@ -442,8 +442,8 @@ public:
     if (Key(sym).isModifier() || ic->capabilityFlags().testAny(CapabilityFlag::PasswordOrSensitive)) return;
     bool plain = !(k.states() & KeyStates{KeyState::Ctrl, KeyState::Alt, KeyState::Super});
     uint32_t u = Key::keySymToUnicode(sym);
-    // 快捷键、方向键、翻页键不排队，前面有字正要上屏就等一下
-    if (committing() && (!plain || !queues(sym, u))) eng_.drain();
+    // 不排队的键（快捷键、方向键、翻页键等）要等前面的处理完；没在组词时，正要上屏的字也要先出来
+    if (plain && active() ? !queues(sym, u) : committing()) eng_.drain();
     bool busy = active();
     if (!plain) {
       if (!busy) forget();
@@ -451,6 +451,7 @@ public:
     }
     bool caps = ev.rawKey().states().test(KeyState::CapsLock);
     if (ic != icRef_.get()) {
+      if (auto *old = icRef_.get(); old && active()) clearUi(old);
       drop();
       forget();
       shown_.clear();
@@ -571,23 +572,24 @@ private:
     return false;
   }
 
-  // 按了空格、回车等，结果还没回来
+  // 按了空格、回车等，结果还没回来（包括已经离开的那句）
   bool committing() const {
     return std::any_of(queue_.begin(), queue_.end(), [](const Item &x) {
-      return x.live && x.q.type != proto::Text && x.q.type != proto::More && x.q.type != proto::Reset;
+      return x.ic.isValid() && x.q.type != proto::Text && x.q.type != proto::More && x.q.type != proto::Reset;
     });
   }
 
-  // 组词时会排队交给引擎的键；其余的键要么给应用，要么翻候选
-  static bool queues(KeySym s, uint32_t u) {
-    return s == FcitxKey_BackSpace || s == FcitxKey_Return || s == FcitxKey_KP_Enter || s == FcitxKey_Escape ||
-           (u >= 32 && u < 127 && u != '-' && u != '=');
+  // 组词时可以直接排队交给引擎的键；其余的要看引擎处理完的结果才知道该怎么办
+  bool queues(KeySym s, uint32_t u) const {
+    if (u >= '1' && u <= '9') return u - '0' <= (uint32_t)cfg_.pageSize.value();
+    return s == FcitxKey_BackSpace || s == FcitxKey_Return || s == FcitxKey_KP_Enter ||
+           (u >= 32 && u < 127 && u != '-' && u != '=' && u != '\'' && u != '"');
   }
 
   void push(proto::Request q) {
     if (q.type != proto::Text && q.type != proto::More) hold();
     queue_.push_back({q, icRef_, true});
-    if (!eng_.send(q)) onDead();
+    if (!retry_ && !eng_.send(q)) onDead(); // 正等着重启引擎的，到时一起重发
   }
 
   // 结束当前组词：没上屏的拼音作废；之前已按空格/标点/选词的照常送回原输入框
@@ -602,32 +604,19 @@ private:
   // 还有选词、退格等没处理完才等引擎。cleared = 预编辑不会被应用提交，要整句自己上屏。
   // 预编辑没显示在应用里的，失焦时没上屏的拼音作废
   void settle(InputContext *ic, bool cleared) {
-    if (!cleared && !inlined(ic)) {
-      bool wait = committing();
-      drop();
-      clearUi(ic);
-      if (wait) eng_.drain();
-      return;
-    }
     std::string raw, shown = cleared ? "" : shown_;
-    bool letters = takeRaw(raw);
-    if (!letters) push({proto::Enter});
-    drop();
+    bool keep = cleared || inlined(ic), letters = keep && takeRaw(raw);
+    if (!letters && (keep || committing())) {
+      if (keep) push({proto::Enter});
+      eng_.drain();
+    }
+    if (active()) drop();
     clearUi(ic);
-    if (!letters) return eng_.drain();
-    if (raw.starts_with(shown)) emit(ic, raw.substr(shown.size()), false); // 其余的应用已经提交了
-  }
-
-  static bool chosen(const std::string &preedit) { // 已经选了前面几个字
-    return std::any_of(preedit.begin(), preedit.end(), [](char c) { return c & 0x80; });
-  }
-
-  // 按回车会上屏的内容，跟引擎的 raw_text 一致
-  std::string rawText() const {
-    if (!chosen(st_.preedit)) return st_.raw;
-    std::string s = st_.preedit;
-    std::erase(s, '\'');
-    return s;
+    if (!letters) return;
+    if (shown.empty())
+      emit(ic, raw, false);
+    else if (raw.starts_with(shown) && raw != shown) // 前面的应用已经提交了
+      ic->commitString(raw.substr(shown.size()));
   }
 
   // 取走还没上屏的字母；前面还有别的键没处理完时返回 false
@@ -636,7 +625,7 @@ private:
       if (x.live ? x.q.type != proto::Text && x.q.type != proto::More
                  : x.q.type != proto::Reset && x.ic.isValid())
         return false;
-    raw = rawText();
+    raw = st_.text;
     for (auto &x : queue_)
       if (x.live) {
         if (x.q.type == proto::Text) raw += x.q.text;
@@ -832,6 +821,7 @@ private:
     if (netOn()) args += "net ";
     if (eng_.setArgs(args)) {
       if (auto *ic = icRef_.get(); ic && active()) settle(ic, true);
+      retry_.reset();
       queue_.clear();
       base_.clear();
       st_ = {};
@@ -843,6 +833,7 @@ private:
 
   // 引擎没了：重启，把最前面那句已打的字母和所有没处理的按键按原样重放
   void onDead() {
+    hold(); // 重放期间由我们负责上屏
     uint64_t t = now(CLOCK_MONOTONIC);
     deaths_.push_back(t);
     while (deaths_.front() + 30000000 < t) deaths_.pop_front();
@@ -950,13 +941,11 @@ private:
     if (!st_.preedit.empty()) {
       bool in = inlined(ic);
       TextFormatFlags f = in ? TextFormatFlags{TextFormatFlag::Underline} : TextFormatFlags{};
-      std::string raw = rawText();
-      if (in) shown_ = raw;
       Text t;
       std::string part;
       size_t i = 0;
       for (char c : st_.preedit) { // 引擎加的分词号只显示，不提交
-        if (c != '\'' || (i < raw.size() && raw[i] == c)) {
+        if (c != '\'' || (i < st_.text.size() && st_.text[i] == c)) {
           part += c, i++;
           continue;
         }
@@ -966,6 +955,7 @@ private:
       }
       t.append(part, f);
       t.setCursor(st_.preedit.size());
+      if (in) shown_ = t.toStringForCommit();
       if (in)
         p.setClientPreedit(t);
       else
