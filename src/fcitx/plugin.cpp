@@ -39,9 +39,7 @@ FCITX_CONFIGURATION(NetConfig, Option<bool> enabled{this, "Enabled", "开启", f
                     Option<bool> clipboard{this, "ClipboardSync", "同步剪贴板", true};
                     Option<bool> image{this, "ImageSync", "同步图片", true};
                     Option<bool> dict{this, "UserDictSync", "同步个人词库和常用语", true};
-                    Option<bool> words{this, "WordPacks", "自动更新官方词库（新词、热词）", true};
-                    Option<std::string> name{this, "DeviceName", "本机名字", "Linux"};
-                    Option<std::string> proxy{this, "Proxy", "代理（留空用系统设置）", ""};);
+                    Option<std::string> name{this, "DeviceName", "本机名字", "Linux"};);
 // 模糊音：配置名就是传给引擎的名字（不能带 =，会存坏）
 FCITX_CONFIGURATION(FuzzyConfig, Option<bool> enabled{this, "Enabled", "开启", false};
                     Option<bool> z{this, "z_zh", "z = zh", true};
@@ -66,7 +64,9 @@ FCITX_CONFIGURATION(
     Option<bool> spaceEnglish{this, "SpaceEnglish", "中文与英文间自动添加空格", false};
     Option<bool> inlinePreedit{this, "InlinePreedit", "在输入框里显示拼音", true};
     Option<bool> smartSpell{this, "SmartSpelling", "智能拼写（拼错一两个字母也能认出词）", true};
+    Option<bool> words{this, "WordPacks", "自动更新官方词库（新词、热词）", true};
     Option<bool> offline{this, "Offline", "单机模式（不联网）", false};
+    Option<std::string> proxy{this, "Proxy", "代理（留空用系统设置）", ""};
     Option<FuzzyConfig> fuzzy{this, "Fuzzy", "模糊音"};
     Option<NetConfig> network{this, "Network", "多端同步"};);
 
@@ -303,10 +303,10 @@ public:
 
   ~NetService() { stop(); }
 
-  void restart(bool on, const std::string &cfg) {
+  void restart(const std::string &cfg) { // 空的就只停不启动
     cfg_ = cfg;
     stop();
-    if (on) start();
+    if (!cfg.empty()) start();
   }
 
   void send(const std::string &l) {
@@ -418,19 +418,24 @@ public:
   const Configuration *getConfig() const override { return &cfg_; }
 
   void setConfig(const RawConfig &c) override {
-    bool old = netOn();
-    std::string oldCfg = netCfg();
+    std::string old = netCfg();
     cfg_.load(c, true);
     saveConfig();
     applyEngine();
-    if (old != netOn() || (netOn() && oldCfg != netCfg()))
+    if (old != netCfg())
       restartNet();
     else
       showMenu();
   }
 
   void reloadConfig() override {
-    readAsIni(cfg_, "conf/wetype-linux.conf");
+    RawConfig raw;
+    readAsIni(raw, "conf/wetype-linux.conf");
+    cfg_.load(raw);
+    if (auto *p = raw.valueByPath("Network/Proxy"); p && !p->empty()) { // 旧版的代理放在“多端同步”里，搬出来
+      if (cfg_.proxy.value().empty()) cfg_.proxy.setValue(*p);
+      saveConfig();
+    }
     applyEngine();
     restartNet();
   }
@@ -794,13 +799,15 @@ private:
 
   bool netOn() const { return !cfg_.offline.value() && cfg_.network.value().enabled.value(); }
 
-  // 发给 wxnet 的配置行；名字、代理里可能有任意字符，用十六进制传
+  // 发给 wxnet 的配置行，不用联网时为空；名字、代理里可能有任意字符，用十六进制传
   std::string netCfg() const {
     auto n = cfg_.network.value();
     std::string name = n.name.value();
     if (name.empty()) name = "Linux";
-    return "config " + ipc::hex(name) + " " + ipc::hex(n.proxy.value()) + " " +
-           (n.clipboard.value() ? "1" : "0") + (n.image.value() ? "1" : "0") + (n.dict.value() ? "1" : "0") + (n.words.value() ? "1" : "0");
+    if (cfg_.offline.value() || (!netOn() && !cfg_.words.value())) return "";
+    std::string l = "config " + ipc::hex(name) + " " + ipc::hex(cfg_.proxy.value()) + " ";
+    for (bool b : {netOn(), n.clipboard.value(), n.image.value(), n.dict.value(), cfg_.words.value()}) l += b ? '1' : '0';
+    return l;
   }
 
   void saveConfig() { // 配置里可能有代理账号密码，只给自己读写
@@ -1023,9 +1030,10 @@ private:
 
   void restartNet() {
     online_ = false;
+    if (!netOn()) wantPair_ = false;
     setPeers("");
     code_.clear();
-    net_.restart(netOn(), netCfg());
+    net_.restart(netCfg());
     showMenu();
   }
 

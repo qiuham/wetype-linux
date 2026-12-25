@@ -103,7 +103,10 @@ static Str read_file(const Str &p) {
 static bool write_file(const Str &p, const Str &d) { // 先写临时文件再改名，不会留下半个文件
   {
     std::ofstream f(p + ".tmp", std::ios::binary | std::ios::trunc);
-    if (!f.write(d.data(), d.size()).flush()) return false;
+    if (!f.write(d.data(), d.size()).flush()) {
+      unlink((p + ".tmp").c_str());
+      return false;
+    }
   }
 
   return !rename((p + ".tmp").c_str(), p.c_str());
@@ -147,7 +150,7 @@ static uint64_t now_ms() {
 }
 
 struct Config {
-  bool clipboard = false, images = false, dict = false, words = false;
+  bool sync = false, clipboard = false, images = false, dict = false, words = false; // sync 关着就只更新官方词库
   Str name = "Linux", proxy;
 };
 
@@ -248,6 +251,7 @@ static bool login() {
     net_reset_uin(ctx, std::to_string(uin).c_str());
     wait_login(n, 5s);
   }
+  if (!cfg.sync) return true; // 只更新官方词库，不收推送
   if (!subscribe()) return false;
   net_start_receive_notify_ws(ctx);
   return true;
@@ -612,7 +616,7 @@ struct Pack {
   Str md5;
 };
 
-static bool only(View s, const char *chars) { return !s.empty() && s.find_first_not_of(chars) == View::npos; }
+static bool made_of(View s, const char *chars) { return !s.empty() && s.find_first_not_of(chars) == View::npos; }
 
 static bool fresh(const Str &p, std::chrono::hours t) { // 时钟往回拨过的不算
   std::error_code ec;
@@ -620,20 +624,30 @@ static bool fresh(const Str &p, std::chrono::hours t) { // 时钟往回拨过的
   return !ec && age >= 0s && age < t;
 }
 
+static Str dir() { return data_root() + "packs/"; }
+
+static bool due() { // 每天一次；没成功的话一小时后再试（tried 记上次尝试的时间）；换了引擎就全部重新问一遍
+  return !fresh(dir() + "tried", 1h) &&
+         !(fresh(dir() + "list", 24h) && read_file(dir() + "list").starts_with(Str(wxime_get_version()) + "\n"));
+}
+
+static bool begin() { // 先记下这次尝试再连网；记不下来（磁盘满、不可写）就不连，免得反复请求
+  std::error_code ec;
+  fs::create_directories(dir(), ec);
+  return write_file(dir() + "tried", "");
+}
+
 static void update() {
-  Str dir = data_root() + "packs/", full = wxime_get_version(); // 形如 0.45.0.weekly_release/…，请求里只要前三段
+  Str dir = words::dir(), full = wxime_get_version(); // 形如 0.45.0.weekly_release/…，请求里只要前三段
   Str ver = full.substr(0, full.find('.', full.find('.', full.find('.') + 1) + 1));
   std::error_code ec;
-  fs::create_directories(dir, ec);
   std::map<Str, Pack> have;
-  std::set<Str> keep{"list", "bad", "loading"};
+  std::set<Str> keep{"list", "bad", "loading", "tried"};
   std::istringstream in(read_file(dir + "list"));
   Str l, n;
-  if (getline(in, l) && l == full) { // 换了引擎就全部重新问一遍
-    if (fresh(dir + "list", 24h)) return;
+  if (getline(in, l) && l == full)
     for (Pack p; in >> p.type >> p.ver >> p.md5 >> n;)
       if (fs::exists(dir + p.md5, ec)) have[n] = p, keep.insert(p.md5);
-  }
   for (auto &e : fs::directory_iterator(dir, ec)) // 上次换下来的到这时才删，引擎早就不用了
     if (!keep.count(e.path().filename())) fs::remove(e.path(), ec);
   Str bad = fresh(dir + "bad", 24h * 7) ? read_file(dir + "bad") : "";
@@ -650,13 +664,13 @@ static void update() {
       if (f.id != 1) continue;
       PbIn i(f.s);
       Str n(i.s(1)), sum(i.s(6)), url(PbIn(i.s(7)).s(1));
-      if (!n.starts_with("cell_dict.") || !only(n, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"))
+      if (!n.starts_with("cell_dict.") || !made_of(n, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"))
         continue; // 基础词库随引擎更新
       if (i.n(12)) {
         have.erase(n);
         continue;
       }
-      if (sum.size() != 32 || !only(sum, "0123456789abcdef") || i.n(3) > INT32_MAX || bad.find(sum) != Str::npos)
+      if (sum.size() != 32 || !made_of(sum, "0123456789abcdef") || i.n(3) > INT32_MAX || bad.find(sum) != Str::npos)
         continue;
       if (Str d = read_file(dir + sum); (d.empty() || md5(d) != sum) && !(trusted(url) && wslink::https(url, nullptr, d, kMaxBlob) &&
                                                            md5(d) == sum && write_file(dir + sum, d))) {
@@ -675,15 +689,21 @@ static void update() {
   log("官方词库：%zu 个词包，%s", have.size(), same ? "没有变化" : "已更新");
 }
 
-static void check() { // 每小时看一眼是否满一天；下载可能很慢，不占主线程
-  static Clock::time_point next = Clock::now();
+static void check() { // 下载可能很慢，不占主线程
   static std::atomic<bool> busy{false};
-  if (!cfg.words || Clock::now() < next || busy.exchange(true)) return;
-  next = Clock::now() + 1h;
+  if (!cfg.words || busy || !due() || !begin()) return;
+  busy = true;
   std::thread([] {
     update();
     busy = false;
   }).detach();
+}
+
+// 没开多端同步：平时不连网，到时间才连上去问一次，问完就退出；插件再拉起来接着等
+[[noreturn]] static void only(const Str &bin) {
+  while (!due() || !begin()) std::this_thread::sleep_for(1min);
+  if (net::start(bin)) update();
+  _exit(0);
 }
 } // namespace words
 
@@ -810,7 +830,7 @@ static void commands() {
   _exit(0); // 插件没了，跟着退出
 }
 
-// 插件在 fd 3 发来的第一行：config <名字 hex> <代理 hex> <剪贴板><图片><词库><官方词库>
+// 插件在 fd 3 发来的第一行：config <名字 hex> <代理 hex> <同步><剪贴板><图片><词库><官方词库>
 static bool read_config() {
   Str l;
   for (char c; ipc::full(3, &c, 1, false);) {
@@ -823,10 +843,8 @@ static bool read_config() {
   cfg.name = ipc::unhex(l.substr(a, b - a));
   cfg.proxy = ipc::unhex(l.substr(b + 1, c - b - 1));
   Str f = l.substr(c + 1);
-  cfg.clipboard = f.size() > 0 && f[0] == '1';
-  cfg.images = f.size() > 1 && f[1] == '1';
-  cfg.dict = f.size() > 2 && f[2] == '1';
-  cfg.words = f.size() > 3 && f[3] == '1';
+  size_t i = 0;
+  for (bool *b : {&cfg.sync, &cfg.clipboard, &cfg.images, &cfg.dict, &cfg.words}) *b = i < f.size() && f[i++] == '1';
   if (cfg.name.empty()) cfg.name = "Linux";
   return true;
 }
@@ -838,6 +856,8 @@ int main() {
   fs::create_directories(data_path(""));
   std::thread(commands).detach();
   wslink::install(cfg.proxy);
+  Str dir = fs::read_symlink("/proc/self/exe").parent_path();
+  if (!cfg.sync) words::only(dir);
   if (int s = ipc::open("wetype-net.sock", true); s < 0)
     log("开不了本机套接字：%s", strerror(errno));
   else
@@ -848,7 +868,6 @@ int main() {
         else
           std::this_thread::sleep_for(1s);
     }).detach();
-  Str dir = fs::read_symlink("/proc/self/exe").parent_path();
   if (!net::start(dir)) {
     log("登录失败");
     std::this_thread::sleep_for(25s);
