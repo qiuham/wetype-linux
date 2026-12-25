@@ -145,3 +145,37 @@ message PushP2PTransferInvite {
   uint64 capabilities = 6;
   bool reInvite = 7;
 }
+message GetImeDictListConfigReq { // 4814/5；GetImeNewHotDictConfigReq（4814/6）前 7 项和第 14 项相同
+  enum expectedDeviceType = 1; // 4 = Mac
+  string engineVersion = 2;
+  repeated ClientDictInfo clientDicts = 3;
+  uint64 featureFlags = 5; // 32 = 要词包，64 = 可以压缩
+  int32 cellDictCompatibleVersion = 7;
+  repeated ImeDictCondition typeFilter = 14;
+}
+message GetImeDictListConfigResp { // 4814/6 的回复前两项相同
+  repeated ImeDictItem dictItemList = 1;
+  uint32 interval = 2;
+}
+message ClientDictInfo {
+  string name = 1;
+  int32 version = 2;
+}
+message ImeDictItem {
+  string name = 1;
+  int32 version = 2;
+  int32 typeId = 3; // 传给 wxime_add_cell_dict
+  enum dictType = 4; // 0 基础词库，1 词包
+  string md5 = 6;
+  ImeDictDownloadItem full = 7;
+  bool del = 12;
+}
+message ImeDictDownloadItem {
+  string cdnURL = 1;
+  string md5 = 2;
+}
+message ImeDictCondition {
+  enum dictType = 1;
+  int32 compatibleVersion = 2;
+  string engineVersion = 3;
+}

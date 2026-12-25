@@ -17,6 +17,8 @@
 extern "C" {
 int wxime_initialize(WximeInitInfo *);
 int wxime_config_dict(WximeDictConfig *);
+uint64_t wxime_add_cell_dict(const char *path, int type, void *fd);
+const char *wxime_get_version();
 uint64_t wxime_create_session(WximeSessionConfig *);
 void wxime_add_session_listener(uint64_t, WximeListener, void *);
 uint8_t wxime_process_input(uint64_t, const char *, uint32_t, const void *, uint32_t);
@@ -98,6 +100,38 @@ static bool net_poll() {
   logged = true;
   return false;
 } // 登录要一会儿才生效，下次再来才算好
+
+// ---------- 官方词包（新词、热词）：wxnet 下载好放在 packs/，清单格式见 wxnet.cpp ----------
+static std::string packs, pack_list; // 目录；启动时读到的清单，之后变了就在空闲时退出，由插件按需重启
+
+static std::string read_packs() {
+  std::ifstream f(packs + "list");
+  return {std::istreambuf_iterator<char>(f), {}};
+}
+
+// 返回是否加载了词包。loading 里记着连续几次没加载完，满三次就当是词包有问题，停用这一批
+static bool load_packs() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  pack_list = read_packs();
+  if (auto n = fs::file_size(packs + "loading", ec); !ec && n >= 3) {
+    fs::rename(packs + "list", packs + "bad", ec);
+    fs::last_write_time(packs + "bad", fs::file_time_type::clock::now(), ec); // 从现在起停用一周
+    fs::remove(packs + "loading", ec);
+    pack_list.clear();
+    return false;
+  }
+  std::istringstream in(pack_list);
+  std::string ver, md5, name;
+  int type;
+  if (!getline(in, ver) || ver != wxime_get_version() || !(in >> type)) return false;
+  std::ofstream(packs + "loading", std::ios::app) << 1;
+  do {
+    if (in >> ver >> md5 >> name && fs::is_regular_file(packs + md5, ec))
+      wxime_add_cell_dict((packs + md5).c_str(), type, nullptr);
+  } while (in >> type);
+  return true;
+}
 
 static void on_ctl(int lfd) { // wxnet 通知“去同步词库”，带同步组号和常用语版本号
   int c = ipc::accept(lfd);
@@ -376,6 +410,8 @@ int main(int argc, char **argv) {
   dc.count = di.size();
   dc.user_dict = ud.c_str();
   wxime_config_dict(&dc);
+  packs = work + "/packs/";
+  bool loaded = load_packs();
   WximeSessionConfig sc;
   memcpy(&sc, wxime_official_sesscfg, sizeof sc);
   sc.cfg_cb_0xe8 = yes;
@@ -390,6 +426,12 @@ int main(int argc, char **argv) {
   sid = wxime_create_session(&sc);
   if (!sid) return 3;
   wxime_add_session_listener(sid, on_event, nullptr);
+  if (loaded) { // 试打一次，没出事才算加载成功
+    for (char c : std::string("nihao")) handle({proto::Text, 0, std::string(1, c)});
+    handle({proto::Reset});
+    std::error_code ec;
+    fs::remove(packs + "loading", ec);
+  }
   net_poll();
   int cfd = ipc::open("wetype-engine.sock", true);
   for (;;) {
@@ -398,11 +440,11 @@ int main(int argc, char **argv) {
     if (k < 0 && errno != EINTR) break;
     if (k <= 0) {
       net_poll();
-      if (!composing() && anon_mb() > 400) break;
+      if (!composing() && (anon_mb() > 400 || read_packs() != pack_list)) break;
       continue;
     }
     if (p[1].revents) on_ctl(cfd);
-    if (!p[0].revents) continue; // 空闲且占用过大就退出，插件会按需重启
+    if (!p[0].revents) continue; // 空闲时占用过大或词包有更新就退出，插件会按需重启
     uint32_t n;
     std::string b;
     if (!ipc::full(3, &n, 4, false) || n > 65536) break;

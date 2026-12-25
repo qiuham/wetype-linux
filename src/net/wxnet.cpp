@@ -1,5 +1,5 @@
 // wxnet：多端同步服务。联网、登录、加密都由官方代码完成，这里只编排流程：
-// 关联设备、剪贴板、常用语，以及替引擎转发个人词库同步。
+// 关联设备、剪贴板、常用语，替引擎转发个人词库同步，以及下载官方词库更新。
 // 由输入法插件启动，经 fd 3 按行对话。收：pair、unpair。发：online 0|1、peers 名字<制表符>名字、code 匹配码
 // 分钟、msg 提示
 #include "clip.h"
@@ -22,6 +22,7 @@
 #include <openssl/rand.h>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -72,6 +73,7 @@ int net_reset_uin(void *, const char *);
 int net_start_task_with_option_v2(void *, int, int, const char *, unsigned, Option *, void *, Done);
 bool net_start_receive_notify_ws(void *);
 void net_generate_device_code_v2(int, const char *, unsigned, char *, size_t *);
+const char *wxime_get_version();
 }
 
 // ---------- 小工具 ----------
@@ -89,9 +91,9 @@ static Str env(const char *k, const Str &def = "") {
   return v && *v ? v : def;
 }
 
-static Str data_path(const Str &n) {
-  return env("XDG_DATA_HOME", env("HOME") + "/.local/share") + "/wetype-linux/net/" + n;
-}
+static Str data_root() { return env("XDG_DATA_HOME", env("HOME") + "/.local/share") + "/wetype-linux/"; }
+
+static Str data_path(const Str &n) { return data_root() + "net/" + n; }
 
 static Str read_file(const Str &p) {
   std::ifstream f(p, std::ios::binary);
@@ -145,7 +147,7 @@ static uint64_t now_ms() {
 }
 
 struct Config {
-  bool clipboard = false, images = false, dict = false;
+  bool clipboard = false, images = false, dict = false, words = false;
   Str name = "Linux", proxy;
 };
 
@@ -599,6 +601,92 @@ static void serve_engine(int fd) {
   }
 }
 
+// ---------- 官方词库（新词、热词）：每天问一次，有新的就下载；引擎发现清单变了会在空闲时换上 ----------
+namespace words {
+constexpr int kMac = 4, kPlain = 32, kPackVer = 15; // 设备类型；只要不压缩的词包；官方程序里的 cellDictVersion
+
+// packs/list：第一行是引擎版本，之后每行一个词包“类型 版本 md5 名字”，文件名就是 md5。
+// packs/bad：引擎加载时反复出事的那份清单，同一版引擎一周内不再用里面的文件
+struct Pack {
+  uint64_t type, ver;
+  Str md5;
+};
+
+static bool only(View s, const char *chars) { return !s.empty() && s.find_first_not_of(chars) == View::npos; }
+
+static bool fresh(const Str &p, std::chrono::hours t) { // 时钟往回拨过的不算
+  std::error_code ec;
+  auto age = fs::file_time_type::clock::now() - fs::last_write_time(p, ec);
+  return !ec && age >= 0s && age < t;
+}
+
+static void update() {
+  Str dir = data_root() + "packs/", full = wxime_get_version(); // 形如 0.45.0.weekly_release/…，请求里只要前三段
+  Str ver = full.substr(0, full.find('.', full.find('.', full.find('.') + 1) + 1));
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  std::map<Str, Pack> have;
+  std::set<Str> keep{"list", "bad", "loading"};
+  std::istringstream in(read_file(dir + "list"));
+  Str l, n;
+  if (getline(in, l) && l == full) { // 换了引擎就全部重新问一遍
+    if (fresh(dir + "list", 24h)) return;
+    for (Pack p; in >> p.type >> p.ver >> p.md5 >> n;)
+      if (fs::exists(dir + p.md5, ec)) have[n] = p, keep.insert(p.md5);
+  }
+  for (auto &e : fs::directory_iterator(dir, ec)) // 上次换下来的到这时才删，引擎早就不用了
+    if (!keep.count(e.path().filename())) fs::remove(e.path(), ec);
+  Str bad = fresh(dir + "bad", 24h * 7) ? read_file(dir + "bad") : "";
+  if (!bad.starts_with(full + "\n")) bad.clear();
+  Pb m;
+  m.n(1, kMac).s(2, ver);
+  for (auto &[n, p] : have) m.m(3, Pb().s(1, n).n(2, p.ver));
+  m.n(5, kPlain).n(7, kPackVer).m(14, Pb().n(1, 1).n(2, kPackVer).s(3, ver));
+  bool all = true;
+  for (int sub : {5, 6}) { // 5 常规词包，6 新词热词
+    auto r = net::sync(sub, m);
+    if (!r) return;
+    for (auto &f : PbIn(*r).f) {
+      if (f.id != 1) continue;
+      PbIn i(f.s);
+      Str n(i.s(1)), sum(i.s(6)), url(PbIn(i.s(7)).s(1));
+      if (!n.starts_with("cell_dict.") || !only(n, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"))
+        continue; // 基础词库随引擎更新
+      if (i.n(12)) {
+        have.erase(n);
+        continue;
+      }
+      if (sum.size() != 32 || !only(sum, "0123456789abcdef") || i.n(3) > INT32_MAX || bad.find(sum) != Str::npos)
+        continue;
+      if (Str d = read_file(dir + sum); (d.empty() || md5(d) != sum) && !(trusted(url) && wslink::https(url, nullptr, d, kMaxBlob) &&
+                                                           md5(d) == sum && write_file(dir + sum, d))) {
+        log("词包下载失败：%s", n.c_str());
+        all = false;
+      } else
+        have[n] = {i.n(3), i.n(2), sum};
+    }
+  }
+  Str now = full + "\n";
+  for (auto &[n, p] : have)
+    now += std::to_string(p.type) + " " + std::to_string(p.ver) + " " + p.md5 + " " + n + "\n";
+  bool same = now == in.str();
+  if (!write_file(dir + "list", now)) return;
+  if (!all) fs::last_write_time(dir + "list", fs::file_time_type::clock::now() - 24h, ec); // 一小时后再试
+  log("官方词库：%zu 个词包，%s", have.size(), same ? "没有变化" : "已更新");
+}
+
+static void check() { // 每小时看一眼是否满一天；下载可能很慢，不占主线程
+  static Clock::time_point next = Clock::now();
+  static std::atomic<bool> busy{false};
+  if (!cfg.words || Clock::now() < next || busy.exchange(true)) return;
+  next = Clock::now() + 1h;
+  std::thread([] {
+    update();
+    busy = false;
+  }).detach();
+}
+} // namespace words
+
 // ---------- 推送 ----------
 static void catch_up() {
   if (!group().id) return;
@@ -722,7 +810,7 @@ static void commands() {
   _exit(0); // 插件没了，跟着退出
 }
 
-// 插件在 fd 3 发来的第一行：config <名字 hex> <代理 hex> <剪贴板><图片><词库>
+// 插件在 fd 3 发来的第一行：config <名字 hex> <代理 hex> <剪贴板><图片><词库><官方词库>
 static bool read_config() {
   Str l;
   for (char c; ipc::full(3, &c, 1, false);) {
@@ -738,6 +826,7 @@ static bool read_config() {
   cfg.clipboard = f.size() > 0 && f[0] == '1';
   cfg.images = f.size() > 1 && f[1] == '1';
   cfg.dict = f.size() > 2 && f[2] == '1';
+  cfg.words = f.size() > 3 && f[3] == '1';
   if (cfg.name.empty()) cfg.name = "Linux";
   return true;
 }
@@ -783,6 +872,7 @@ int main() {
       else
         check_group();
       if (Clock::now() - dict_at > 30min) sync_dict();
+      words::check();
     } // 对端增删设备不一定有推送，顺便查一次
     else {
       if (net::online) tell("online 0");

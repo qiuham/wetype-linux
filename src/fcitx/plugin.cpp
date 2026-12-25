@@ -39,6 +39,7 @@ FCITX_CONFIGURATION(NetConfig, Option<bool> enabled{this, "Enabled", "开启", f
                     Option<bool> clipboard{this, "ClipboardSync", "同步剪贴板", true};
                     Option<bool> image{this, "ImageSync", "同步图片", true};
                     Option<bool> dict{this, "UserDictSync", "同步个人词库和常用语", true};
+                    Option<bool> words{this, "WordPacks", "自动更新官方词库（新词、热词）", true};
                     Option<std::string> name{this, "DeviceName", "本机名字", "Linux"};
                     Option<std::string> proxy{this, "Proxy", "代理（留空用系统设置）", ""};);
 // 模糊音：配置名就是传给引擎的名字（不能带 =，会存坏）
@@ -799,7 +800,7 @@ private:
     std::string name = n.name.value();
     if (name.empty()) name = "Linux";
     return "config " + ipc::hex(name) + " " + ipc::hex(n.proxy.value()) + " " +
-           (n.clipboard.value() ? "1" : "0") + (n.image.value() ? "1" : "0") + (n.dict.value() ? "1" : "0");
+           (n.clipboard.value() ? "1" : "0") + (n.image.value() ? "1" : "0") + (n.dict.value() ? "1" : "0") + (n.words.value() ? "1" : "0");
   }
 
   void saveConfig() { // 配置里可能有代理账号密码，只给自己读写

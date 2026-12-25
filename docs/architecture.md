@@ -22,6 +22,7 @@ Fcitx5（系统自带，不修改、不打包）
 |---|---|
 | 拼音、候选、学习 | 官方 `wxime_*` |
 | 个人词库、常用语同步 | 官方引擎（`wxime_group_sync_info_changed`），我们转发请求、代传文件（官方的 `wxime_register_client_cos_api` 回调） |
+| 官方词库（新词、热词）更新 | 官方服务器下发（命令 4814/5、4814/6），wxnet 每天检查、下载、核对 MD5，写进数据目录 `packs/`；wxengine 启动时用官方 `wxime_add_cell_dict` 加载，发现清单变了就在空闲时退出、由插件按需重启。连续三次没加载完就停用这批（记在 `packs/bad`，同一版引擎一周后再试）。升级引擎时核对 `wxnet.cpp` 里的 `kPackVer`（官方 `cellDictVersion`） |
 | 登录、加密、请求、推送 | 官方 `net_*` |
 | WebSocket / HTTPS 传输 | 我们用 libcurl；官方由 Mac 系统库提供，这几处在 `convert/compat.cpp` 里换成我们的出口（`wxnative_set_net`、`wxnative_set_ws` 是我们加的，不是官方接口） |
 | 关联设备、剪贴板的流程 | 我们编排；官方在 Mac 界面层，没有可调用的导出函数。命令号、报文字段取自官方程序（`docs/messages.proto`，由 `convert/protos.py` 读出） |
